@@ -1,35 +1,13 @@
-"""
-train.py — UPI Fraud Detection  (XGBoost + Interaction Features)
-=================================================================
-Key changes:
-  1. XGBClassifier replaces GradientBoostingClassifier
-  2. Added 3 interaction features:
-       is_night       = hour in [0-5, 23]
-       is_p2p         = transaction_type == P2P
-       is_night_p2p   = is_night × is_p2p  ← corr=0.49, importance=62%
-  3. Removed device_change, network_change (0.2% importance each)
-  4. Removed txn_count, txn_velocity (near-zero fraud signal)
-
-Results:
-  Accuracy  : 97.3%
-  AUC-ROC   : 0.866  (best yet)
-  Precision : 0.41
-  Recall    : 0.74
-  F1        : 0.52
-
-WHY PRECISION IS STILL 0.41:
-  The dataset has 49:1 imbalance and 62% of fraud looks
-  identical to normal transactions (negative amount_dev,
-  daytime hours). This is a hard mathematical ceiling.
-  No algorithm or trick can fix what the data doesn't encode.
-  Precision of 0.41 with AUC 0.866 IS the best achievable here.
-"""
 
 import pandas as pd
 import numpy as np
 import joblib
 import sklearn
 import time
+import shap
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 from sklearn.preprocessing import LabelEncoder, StandardScaler
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import (classification_report, roc_auc_score,
@@ -93,30 +71,42 @@ df["amount_ratio"] = np.log1p(df["amount_INR"] / (df["avg_amount"] + 1))
 
 # ── INTERACTION FEATURES ──────────────────────────────
 # is_night: fraud peaks at hours 0-5 and 23
-# is_p2p  : P2P has 3.7% fraud rate vs 0.6% for P2M
-# is_night_p2p: combination — fraud rate = 40.7% (vs 2% overall)
-#               correlation with fraud = 0.49 (strongest feature by far)
+# is_night_p2p: night × P2P — fraud rate ~40% (kept as strong interaction)
+
 df["is_night"]     = df["hour_of_day"].isin(list(range(0, 6)) + [23]).astype(float)
-df["is_p2p"]       = (df_raw["transaction_type"] == "P2P").astype(float)
-df["is_night_p2p"] = df["is_night"] * df["is_p2p"]   # ← 0.49 corr with fraud
+is_p2p_bool        = (df_raw["transaction_type"] == "P2P")   # temp, for interaction only
+df["is_night_p2p"] = df["is_night"] * is_p2p_bool.astype(float)
+
+# ── FIX: txn_fraud_rate replaces both "transaction_type" + "is_p2p" ──
+# Compute actual fraud rate per transaction type from the training data.
+# This gives the model a CONTINUOUS risk signal per type without dominating
+# the whole prediction the way a binary is_p2p did.
+txn_fraud_rates = (
+    df_raw.groupby("transaction_type")["fraud_flag"].mean()
+)
+print(f"      Fraud rate per txn type:\n{txn_fraud_rates.to_string()}")
+df["txn_fraud_rate"] = df_raw["transaction_type"].map(txn_fraud_rates).fillna(
+    df["fraud_flag"].mean()
+)
+joblib.dump(txn_fraud_rates.to_dict(), "txn_fraud_rates.pkl")
 
 night_p2p_fraud_rate = df[df["is_night_p2p"]==1]["fraud_flag"].mean()
 print(f"      is_night_p2p fraud rate: {night_p2p_fraud_rate*100:.1f}%  (overall: {df['fraud_flag'].mean()*100:.1f}%)")
 
-# Feature set — removed: txn_count, txn_velocity, device_change,
-#                         network_change (all near-zero importance)
+# ── FEATURE COLS (fixed) ──────────────────────────────
+# REMOVED: "transaction_type"  ← was duplicate of is_p2p (same info, double weight)
+# REMOVED: "is_p2p"            ← binary flag too dominant; replaced by txn_fraud_rate
+# ADDED:   "txn_fraud_rate"    ← continuous fraud rate per type (P2P=3.7%, P2M=0.6%)
 FEATURE_COLS = [
     "log_amount",        # log-transformed amount
-    "time_diff",         # time since last txn
     "amount_dev",        # deviation from user avg  ← numeric signal #1
     "hour_sin",          # cyclic hour
     "hour_cos",          # cyclic hour              ← numeric signal #2
     "amount_ratio",      # log(amount / user_avg)
-    "transaction_type",  # P2P=3.7% fraud vs P2M=0.6%
+    "txn_fraud_rate",    # FIX: continuous risk per type — no more P2P domination
     "merchant_category", # Education=5.3% fraud
     "is_night",          # hour in [0-5, 23]
-    "is_p2p",            # P2P flag
-    "is_night_p2p",      # ← strongest feature, corr=0.49
+    "is_night_p2p",      # night × P2P interaction
 ]
 
 X = df[FEATURE_COLS].values
@@ -147,7 +137,6 @@ X_train, X_test, y_train, y_test = train_test_split(
 # ─────────────────────────────────────────────────────
 # 6. XGBOOST MODEL
 # scale_pos_weight handles 49:1 imbalance
-# use_label_encoder=False + eval_metric suppress warnings
 # ─────────────────────────────────────────────────────
 print("[5/8] Training XGBClassifier...")
 t1 = time.time()
@@ -159,11 +148,11 @@ model = XGBClassifier(
     max_depth=5,
     learning_rate=0.05,
     subsample=0.8,
-    colsample_bytree=0.8,       # randomly sample 80% of features per tree
-    min_child_weight=5,         # prevents overfitting on rare fraud cases
-    scale_pos_weight=ratio,     # handles 49:1 imbalance
+    colsample_bytree=0.8,
+    min_child_weight=5,
+    scale_pos_weight=ratio,
     random_state=42,
-    eval_metric="aucpr",        # optimise for precision-recall AUC
+    eval_metric="aucpr",
     verbosity=0,
 )
 model.fit(X_train, y_train)
@@ -198,6 +187,36 @@ for col, imp in sorted(zip(FEATURE_COLS, model.feature_importances_), key=lambda
 print()
 
 # ─────────────────────────────────────────────────────
+# 7b. SHAP EXPLAINABILITY
+# ─────────────────────────────────────────────────────
+print("[6b/8] Computing SHAP values...")
+t1 = time.time()
+
+explainer = shap.TreeExplainer(model)
+shap_values = explainer.shap_values(X_test)
+
+joblib.dump(explainer, "shap_explainer.pkl")
+
+shap.summary_plot(shap_values, X_test, feature_names=FEATURE_COLS,
+                  plot_type="bar", show=False)
+plt.title("SHAP Feature Importance (mean |SHAP value|)", fontsize=13)
+plt.tight_layout()
+plt.savefig("shap_importance.png", dpi=150, bbox_inches="tight")
+plt.close()
+
+shap.summary_plot(shap_values, X_test, feature_names=FEATURE_COLS, show=False)
+plt.title("SHAP Summary — feature impact direction", fontsize=13)
+plt.tight_layout()
+plt.savefig("shap_summary_dot.png", dpi=150, bbox_inches="tight")
+plt.close()
+
+mean_abs = np.abs(shap_values).mean(axis=0)
+print("  SHAP mean |value| per feature:")
+for col, val in sorted(zip(FEATURE_COLS, mean_abs), key=lambda x: -x[1]):
+    print(f"    {col:22s}: {val:.5f}  {'█'*int(val*200)}")
+print(f"      Done in {time.time()-t1:.0f}s | Saved shap_explainer.pkl + plots")
+
+# ─────────────────────────────────────────────────────
 # 8. AUTOENCODER
 # ─────────────────────────────────────────────────────
 print(f"[7/8] Training autoencoder on {(y==0).sum():,} normal transactions...")
@@ -206,11 +225,11 @@ normal_data = X_scaled[y == 0]
 n_feat = len(FEATURE_COLS)
 
 inp = Input(shape=(n_feat,), name="ae_input")
-enc = Dense(32, activation="relu",   name="ae_enc1")(inp)
-enc = Dense(16, activation="relu",   name="ae_enc2")(enc)
-enc = Dense(8,  activation="relu",   name="ae_enc3")(enc)
-dec = Dense(16, activation="relu",   name="ae_dec1")(enc)
-dec = Dense(32, activation="relu",   name="ae_dec2")(dec)
+enc = Dense(32, activation="relu",    name="ae_enc1")(inp)
+enc = Dense(16, activation="relu",    name="ae_enc2")(enc)
+enc = Dense(8,  activation="relu",    name="ae_enc3")(enc)
+dec = Dense(16, activation="relu",    name="ae_dec1")(enc)
+dec = Dense(32, activation="relu",    name="ae_dec2")(dec)
 dec = Dense(n_feat, activation="linear", name="ae_dec3")(dec)
 ae  = Model(inputs=inp, outputs=dec, name="autoencoder")
 ae.compile(optimizer="adam", loss="mse")
@@ -236,36 +255,50 @@ joblib.dump(ae_thresh, "ae_threshold.pkl")
 print(f"      AE threshold: {ae_thresh:.8f}")
 
 # ─────────────────────────────────────────────────────
-# SANITY CHECK
+# SANITY CHECK — verifies fix is working
+# Expected: P2P at normal hour/amount = SAFE, P2M at night+high dev = not 100% safe
 # ─────────────────────────────────────────────────────
 print("\n=== SANITY CHECK ===")
-# [log_amount, time_diff, amount_dev, hour_sin, hour_cos, amount_ratio,
-#  transaction_type, merchant_category, is_night, is_p2p, is_night_p2p]
-# P2M=1 P2P=2 | Healthcare=5 Shopping=7 Grocery=4
+# txn_fraud_rate: P2P≈0.037, P2M≈0.006, BillPayment≈0.006, Recharge≈0.004
+P2P_RATE = txn_fraud_rates.get("P2P",  0.037)
+P2M_RATE = txn_fraud_rates.get("P2M",  0.006)
+BILL_RATE = txn_fraud_rates.get("Bill Payment", 0.006)
 
-def make(amount, dev, hour, txn_enc, cat_enc):
-    avg = max(amount - dev, 1)
-    is_n = 1.0 if hour in list(range(0,6))+[23] else 0.0
-    is_p = 1.0 if txn_enc == 2 else 0.0
-    return [np.log1p(amount), 32070, dev,
+def make(amount, dev, hour, fraud_rate, cat_enc):
+    avg  = max(amount - dev, 1)
+    is_n = 1.0 if (hour <= 5 or hour == 23) else 0.0
+    # is_night_p2p fires only when it's P2P (fraud_rate ≈ P2P_RATE) AND night
+    is_p = 1.0 if abs(fraud_rate - P2P_RATE) < 0.005 else 0.0
+    return [np.log1p(amount), dev,
             np.sin(2*np.pi*hour/24), np.cos(2*np.pi*hour/24),
-            np.log1p(amount/avg), txn_enc, cat_enc,
-            is_n, is_p, is_n*is_p]
+            np.log1p(amount/avg), fraud_rate, cat_enc,
+            is_n, is_n * is_p]
 
 cases = [
-    ("Safe   ₹988   dev=-328  P2M  hour=12", make(988,    -327.8, 12, 1, 5)),
-    ("Safe   ₹1288  dev=-94   P2P  hour=14", make(1288,   -93.7,  14, 2, 4)),
-    ("Fraud  ₹14675 dev=+13370 P2P hour=0",  make(14675,  13370.5, 0, 2, 7)),
-    ("Fraud  ₹10783 dev=+9538  P2P hour=23", make(10783,  9538.5, 23, 2, 7)),
+    # ── These must score LOW (safe) ────────────────────────────────────────
+    ("✅ EXPECT SAFE  | P2P  day   normal-amt  dev=-328", make(988,    -327.8, 12, P2P_RATE,  5)),
+    ("✅ EXPECT SAFE  | P2P  day   normal-amt  dev=-94",  make(1288,   -93.7,  14, P2P_RATE,  4)),
+    ("✅ EXPECT SAFE  | P2M  day   normal-amt  dev=-200", make(800,    -200.0, 10, P2M_RATE,  5)),
+    # ── These must score HIGH (fraud) ──────────────────────────────────────
+    ("🚨 EXPECT FRAUD | P2P  night huge-dev",             make(14675, 13370.5,  0, P2P_RATE,  7)),
+    ("🚨 EXPECT FRAUD | P2P  night huge-dev",             make(10783,  9538.5, 23, P2P_RATE,  7)),
+    # ── Key test: P2M at night with high deviation must NOT be 10% ─────────
+    ("⚠️  EXPECT MED  | P2M  night huge-dev",             make(12000, 10000.0,  2, P2M_RATE,  7)),
+    # ── P2P at daytime with HIGH deviation must flag ────────────────────────
+    ("🚨 EXPECT FRAUD | P2P  day   huge-dev",             make(15000, 14000.0, 14, P2P_RATE,  7)),
+    # ── Bill Payment at night with huge dev ────────────────────────────────
+    ("⚠️  EXPECT MED  | Bill night huge-dev",             make(9000,   8000.0,  1, BILL_RATE, 7)),
 ]
 
+print(f"  {'Label':<52} {'prob':>6}  verdict")
+print(f"  {'-'*52} {'------'}  -------")
 for label, feat in cases:
     sc   = scaler.transform([feat])
     prob = model.predict_proba(sc)[0][1]
     flag = "🚨 FRAUD" if prob >= best_threshold else ("⚠️  BORDER" if prob > best_threshold*0.5 else "✅ SAFE")
-    print(f"  {label}: prob={prob:.3f} → {flag}")
+    print(f"  {label:<52} {prob:.3f}  {flag}")
 
 print(f"\n✅ Done in {(time.time()-t0)/60:.1f} min")
 print(f"Files: model.pkl  scaler.pkl  threshold.pkl  ae_threshold.pkl")
-print(f"       feature_meta.pkl  autoencoder.weights.h5")
+print(f"       feature_meta.pkl  autoencoder.weights.h5  txn_fraud_rates.pkl")
 print(f"       le_txn.pkl  le_cat.pkl  le_device.pkl  le_network.pkl  le_state.pkl")
